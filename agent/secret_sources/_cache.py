@@ -44,9 +44,10 @@ class CachedFetch:
 
     secrets: dict[str, str]
     fetched_at: float
+    stale: bool = False
 
     def is_fresh(self, ttl_seconds: float) -> bool:
-        return ttl_seconds > 0 and (time.time() - self.fetched_at) < ttl_seconds
+        return not self.stale and ttl_seconds > 0 and (time.time() - self.fetched_at) < ttl_seconds
 
 
 def resolve_cache_home(home_path: Optional[Path] = None) -> Path:
@@ -86,7 +87,7 @@ def entry_from_payload(payload: object) -> Optional[CachedFetch]:
     if not isinstance(secrets, dict) or not isinstance(fetched_at, (int, float)):
         return None
     typed = {k: v for k, v in secrets.items() if isinstance(k, str) and isinstance(v, str)}
-    return CachedFetch(secrets=typed, fetched_at=float(fetched_at))
+    return CachedFetch(secrets=typed, fetched_at=float(fetched_at), stale=payload.get("stale") is True)
 
 
 def atomic_write_json(path: Path, payload: dict) -> None:
@@ -130,7 +131,9 @@ class DiskCache(Generic[K]):
     def _current_path(self, home_path: Optional[Path]) -> Path:
         return current_cache_path(resolve_cache_home(home_path), self._basename)
 
-    def read(self, key: K, ttl_seconds: float, home_path: Optional[Path] = None) -> Optional[CachedFetch]:
+    def read(
+        self, key: K, ttl_seconds: float, home_path: Optional[Path] = None, *, allow_stale: bool = False,
+    ) -> Optional[CachedFetch]:
         """Fresh cached entry for ``key``, or None (I/O error, mismatch, stale)."""
         if ttl_seconds <= 0:
             return None
@@ -142,13 +145,23 @@ class DiskCache(Generic[K]):
         if not isinstance(payload, dict) or payload.get("key") != self._key_serializer(key):
             return None
         entry = entry_from_payload(payload)
-        return entry if entry is not None and entry.is_fresh(ttl_seconds) else None
+        if entry is None:
+            return None
+        if allow_stale:
+            return entry if (time.time() - entry.fetched_at) < ttl_seconds else None
+        return entry if entry.is_fresh(ttl_seconds) else None
 
     def write(self, key: K, entry: CachedFetch, ttl_seconds: float, home_path: Optional[Path] = None) -> None:
         """Persist ``entry`` atomically at mode 0600; no-op when ``ttl_seconds <= 0`` or on I/O error."""
         if ttl_seconds <= 0:
             return
-        payload = {"key": self._key_serializer(key), "secrets": entry.secrets, "fetched_at": entry.fetched_at}
+        payload: dict[str, object] = {
+            "key": self._key_serializer(key),
+            "secrets": entry.secrets,
+            "fetched_at": entry.fetched_at,
+        }
+        if entry.stale:
+            payload["stale"] = True
         try:
             atomic_write_json(self._current_path(home_path), payload)
         except OSError:

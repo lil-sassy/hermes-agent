@@ -168,29 +168,87 @@ def _run_op_read(op: Path, reference: str, *, account: str = "", token_value: st
     return value
 
 
+_TRANSIENT_ERROR_KINDS = (ErrorKind.NETWORK, ErrorKind.TIMEOUT, ErrorKind.RATE_LIMITED)
+
+
+class _FetchPair(tuple[dict[str, str], list[str]]):
+    stale: bool = False
+
+    def __new__(cls, secrets: dict[str, str], warnings: list[str], *, stale: bool = False) -> _FetchPair:
+        pair = super().__new__(cls, (secrets, warnings))
+        pair.stale = stale
+        return pair
+
+
+def _recover_stale_secrets(
+    *, cache_key: _CacheKey, valid: dict[str, str], secrets: dict[str, str],
+    read_errors: list[tuple[str, ErrorKind]], warnings: list[str],
+    cache_ttl_seconds: float, home_path: Optional[Path],
+) -> bool:
+    disk = _STORE.disk.read(cache_key, float("inf"), home_path, allow_stale=True)
+    if disk is None:
+        _STORE.memory.pop(cache_key, None)
+        return False
+    stale = max((e for e in (_STORE.memory.get(cache_key), disk) if e), key=lambda e: e.fetched_at)
+    used_stale = False
+    if all(kind in _TRANSIENT_ERROR_KINDS for _, kind in read_errors):
+        recovered = [name for name, _ in read_errors if name in stale.secrets]
+        if recovered:
+            secrets.update({name: stale.secrets[name] for name in recovered})
+            used_stale = True
+            age = int(max(0.0, time.time() - stale.fetched_at))
+            warnings.append(f"op live fetch failed; kept {len(recovered)} cached secret(s) ({age}s old)")
+    if len(secrets) < len(valid):
+        _STORE.memory.pop(cache_key, None)
+        _STORE.disk.clear(home_path)
+    elif secrets != stale.secrets or (used_stale and not (stale.stale and disk.stale)):
+        merged_at = (
+            min(stale.fetched_at + 1e-3, max(stale.fetched_at, time.time()))
+            if secrets != stale.secrets
+            else stale.fetched_at
+        )
+        _STORE.store(cache_key, CachedFetch(secrets=dict(secrets), fetched_at=merged_at, stale=True),
+                     cache_ttl_seconds, home_path)
+    return used_stale
+
+
 def fetch_onepassword_secrets(
     *, references: dict[str, str], account: str = "", token_env: str = _DEFAULT_TOKEN_ENV,
     binary: Optional[Path] = None, binary_path: str = "", use_cache: bool = True,
     cache_ttl_seconds: float = 300, home_path: Optional[Path] = None,
 ) -> tuple[dict[str, str], list[str]]:
-    """Resolve ``references`` (name → ``op://…``) to ``(secrets, warnings)``.
+    """Resolve ``references`` (name -> ``op://...``) to ``(secrets, warnings)``.
 
     Raises ``RuntimeError`` only when no ``op`` binary is available; per-ref
-    failures become warnings. Only a complete, error-free pull is cached, so a
-    transient auth failure isn't frozen in for the whole TTL window.
+    failures become warnings. Fresh entries are written only on complete,
+    error-free pulls (``cache_ttl_seconds > 0``). When an expired pull hits
+    only transient errors (rate limit, timeout, network) and a matching
+    ``op_cache.json`` exists, failed refs fall back to cached values and the
+    entry is kept marked stale (preserving any live rotations in a complete
+    merged map) so subsequent pulls still retry live even if the TTL grows.
+    Any auth or permanent per-ref error suppresses stale recovery for the pull
+    and evicts the cache.
     """
     valid, warnings = _validate_references(references)
     if not valid:
-        return {}, warnings
+        return _FetchPair({}, warnings)
 
     token_value = get_source_environment().get(token_env, "").strip()
     cache_key: _CacheKey = (_auth_fingerprint(token_env), account or "",
                             str(home_path) if home_path is not None else "", _refs_fingerprint(valid))
 
-    if use_cache:
+    if use_cache and cache_ttl_seconds > 0:
         cached = _STORE.lookup(cache_key, cache_ttl_seconds, home_path)
         if cached is not None:
-            return dict(cached.secrets), warnings
+            disk = _STORE.disk.read(cache_key, float("inf"), home_path, allow_stale=True)
+            if disk is not None and (
+                disk.fetched_at > cached.fetched_at
+                or (disk.stale and disk.fetched_at >= cached.fetched_at)
+            ):
+                _STORE.memory[cache_key] = disk
+                cached = disk if disk.is_fresh(cache_ttl_seconds) else None
+            if cached is not None:
+                return _FetchPair(dict(cached.secrets), warnings)
 
     op = binary or find_op(binary_path)
     if op is None:
@@ -207,24 +265,17 @@ def fetch_onepassword_secrets(
             warnings.append(str(exc))
             read_errors.append((name, _classify_op_error(str(exc))))
 
+    used_stale = False
     if use_cache and cache_ttl_seconds > 0 and not read_errors and secrets:
         _STORE.store(cache_key, CachedFetch(secrets=dict(secrets), fetched_at=time.time()),
                      cache_ttl_seconds, home_path)
     elif use_cache and cache_ttl_seconds > 0 and read_errors:
-        if disk := _STORE.disk.read(cache_key, float("inf"), home_path):
-            stale = max((e for e in (_STORE.memory.get(cache_key), disk) if e), key=lambda e: e.fetched_at)
-            if not any(k == ErrorKind.AUTH_FAILED for _, k in read_errors) and (recovered := [n for n, k in read_errors if k in (ErrorKind.NETWORK, ErrorKind.TIMEOUT, ErrorKind.RATE_LIMITED) and n in stale.secrets]):
-                secrets.update({n: stale.secrets[n] for n in recovered})
-                warnings.append(f"op live fetch failed; kept {len(recovered)} cached secret(s) ({int(max(0.0, time.time() - stale.fetched_at))}s old)")
-            if len(secrets) < len(valid):
-                _STORE.memory.pop(cache_key, None)
-                _STORE.disk.clear(home_path)
-            elif secrets != stale.secrets:
-                _STORE.store(cache_key, CachedFetch(secrets=dict(secrets), fetched_at=min(stale.fetched_at + 1e-3, time.time() - cache_ttl_seconds)), cache_ttl_seconds, home_path)
-        else:
-            _STORE.memory.pop(cache_key, None)
+        used_stale = _recover_stale_secrets(
+            cache_key=cache_key, valid=valid, secrets=secrets, read_errors=read_errors,
+            warnings=warnings, cache_ttl_seconds=cache_ttl_seconds, home_path=home_path,
+        )
 
-    return secrets, warnings
+    return _FetchPair(secrets, warnings, stale=used_stale)
 
 
 def _missing_binary_error(binary_path: str) -> str:
@@ -280,15 +331,18 @@ def apply_onepassword_secrets(
         return result
 
     try:
-        secrets, fetch_warnings = fetch_onepassword_secrets(
+        fetched = fetch_onepassword_secrets(
             references=refs_to_fetch, account=account, token_env=service_account_token_env,
             binary=binary, cache_ttl_seconds=cache_ttl_seconds, home_path=home_path)
     except RuntimeError as exc:
         result.error = str(exc)
         return result
 
+    secrets, fetch_warnings = fetched
     result.secrets = secrets
     result.warnings.extend(fetch_warnings)
+    result.stale = isinstance(fetched, _FetchPair) and fetched.stale
+    result.unresolved = sorted(name for name in refs_to_fetch if name not in secrets)
     for name, value in secrets.items():
         if _guarded(name):  # defensive re-check: keys should already be ⊆ refs_to_fetch
             if name not in result.skipped:
@@ -350,15 +404,18 @@ class OnePasswordSource(SecretSource):
             return result.fail(_missing_binary_error(binary_path), ErrorKind.BINARY_MISSING)
 
         try:
-            secrets, fetch_warnings = fetch_onepassword_secrets(
+            fetched = fetch_onepassword_secrets(
                 references=valid, account=str(cfg.get("account") or ""), token_env=self.token_env(cfg),
                 binary=binary, cache_ttl_seconds=coerce_float(cfg.get("cache_ttl_seconds", 300), 300.0),
                 home_path=home_path)
         except RuntimeError as exc:
             return result.fail(str(exc), _classify_op_error(str(exc)))
 
+        secrets, fetch_warnings = fetched
         result.secrets = secrets
         result.warnings.extend(fetch_warnings)
+        result.stale = isinstance(fetched, _FetchPair) and fetched.stale
+        result.unresolved = sorted(name for name in valid if name not in secrets)
         return result
 
 

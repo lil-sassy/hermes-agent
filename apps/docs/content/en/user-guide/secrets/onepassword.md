@@ -150,7 +150,9 @@ Successful, complete pulls are cached in-process and on disk at `<hermes_home>/o
 
 - stores only resolved secret **values** — never the service-account token or any raw auth material (auth is fingerprinted into the cache key);
 - is invalidated when the token, account, `OP_SESSION_*` variables, or the set of references change;
-- is **not** written when a pull had any per-reference error, so a transient auth failure isn't frozen in for the TTL;
+- never creates a fresh cache entry when a pull has per-reference errors;
+- falls back to cached values when an expired pull hits only transient per-reference errors (rate limits, timeouts, network errors) with `cache_ttl_seconds > 0` and an existing matching `op_cache.json`. The entry is kept marked stale (updating the complete merged map in place if any live ref rotated) so rotated values survive a follow-up outage while subsequent pulls still retry live even if `cache_ttl_seconds` is increased;
+- suppresses stale fallback and evicts both the in-process and on-disk cache whenever any reference fails with an authentication or permanent error;
 - is fully disabled — reads *and* writes — when `cache_ttl_seconds: 0`.
 
 ## Security notes

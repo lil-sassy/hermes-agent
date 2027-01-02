@@ -748,3 +748,95 @@ def test_cron_reload_keeps_onepassword_secrets_on_rate_limit(tmp_path, monkeypat
     now[0] = 1100.0
     scheduler._reload_dotenv_and_publish_delivery_target({})
     assert os.environ["OPENROUTER_API_KEY"] == "sk-live" and env_loader.get_secret_source_values(tmp_path) == {"OPENROUTER_API_KEY": "sk-live"} and next(replies, None) is None
+
+
+def test_routed_home_recovers_from_rate_limit_and_picks_up_rotation(tmp_path, monkeypatch, request, _fresh_registry):
+    from agent.secret_scope import build_profile_secret_scope
+    from agent.secret_sources import onepassword as op
+
+    home = tmp_path / "profiles" / "worker"
+    home.mkdir(parents=True)
+    request.addfinalizer(lambda: op._reset_cache_for_tests(home))
+    (home / ".env").write_text("OPENROUTER_API_KEY=placeholder\nANTHROPIC_API_KEY=placeholder\n", encoding="utf-8")
+
+    def write_cfg(ttl: int) -> None:
+        (home / "config.yaml").write_text(
+            "secrets:\n"
+            "  onepassword:\n"
+            "    enabled: true\n"
+            f"    cache_ttl_seconds: {ttl}\n"
+            "    env:\n"
+            "      OPENROUTER_API_KEY: op://V/I/a\n"
+            "      ANTHROPIC_API_KEY: op://V/I/b\n",
+            encoding="utf-8",
+        )
+
+    write_cfg(60)
+    now, mono, calls, mid_refresh_scopes = [1000.0], [500.0], [], []
+    phase = [
+        {"a": op.subprocess.CompletedProcess([], 0, "sk-v1\n", ""), "b": op.subprocess.CompletedProcess([], 0, "ant-v1\n", "")},
+        {"a": op.subprocess.CompletedProcess([], 0, "sk-v2\n", ""), "b": op.subprocess.CompletedProcess([], 1, "", "Too many requests. Your client has been rate-limited.")},
+        {"a": op.subprocess.CompletedProcess([], 1, "", "429 rate-limited"), "b": op.subprocess.CompletedProcess([], 1, "", "429 rate-limited")},
+        {"a": op.subprocess.CompletedProcess([], 1, "", '"OpenRouter" isn\'t an item'), "b": op.subprocess.CompletedProcess([], 1, "", "429 rate-limited")},
+        {"a": op.subprocess.CompletedProcess([], 0, "sk-v2\n", ""), "b": op.subprocess.CompletedProcess([], 0, "ant-v2\n", "")},
+    ]
+    stage = [0]
+
+    def fake_run(cmd, **k):
+        ref = cmd[-1][-1]
+        calls.append((stage[0], ref))
+        if stage[0] == 2 and ref == "a":
+            mid_refresh_scopes.append(build_profile_secret_scope(home)["ANTHROPIC_API_KEY"])
+        return phase[stage[0]][ref]
+
+    monkeypatch.setattr(op, "find_op", lambda *_a, **_k: Path("/fake/op"))
+    monkeypatch.setattr(op.time, "time", lambda: now[0])
+    monkeypatch.setattr(op.subprocess, "run", fake_run)
+    monkeypatch.setattr(env_loader, "_monotonic", lambda: mono[0], raising=False)
+    retry_sec = getattr(env_loader, "_DEGRADED_SOURCE_RETRY_SEC", 30.0)
+
+    assert env_loader.hydrate_profile_secret_sources(home) == {"OPENROUTER_API_KEY": "sk-v1", "ANTHROPIC_API_KEY": "ant-v1"}
+    env_loader.reset_secret_source_cache(home)
+    op._CACHE.clear()
+    now[0] = 1100.0
+    stage[0] = 1
+
+    assert env_loader.hydrate_profile_secret_sources(home) == {"OPENROUTER_API_KEY": "sk-v2", "ANTHROPIC_API_KEY": "ant-v1"}
+    assert build_profile_secret_scope(home)["ANTHROPIC_API_KEY"] == "ant-v1"
+    assert hermes_home_key(home) not in env_loader._APPLIED_HOMES
+    assert env_loader.secret_sources_ready(home) is True
+    assert len(calls) == 4
+
+    mono[0] += retry_sec / 2
+    stage[0] = 4
+    assert env_loader.hydrate_profile_secret_sources(home) == {"OPENROUTER_API_KEY": "sk-v2", "ANTHROPIC_API_KEY": "ant-v1"}
+    assert len(calls) == 4
+
+    write_cfg(300)
+    mono[0] += retry_sec
+    now[0] += retry_sec
+    assert env_loader.secret_sources_ready(home) is False
+    stage[0] = 2
+    assert env_loader.hydrate_profile_secret_sources(home) == {"OPENROUTER_API_KEY": "sk-v2", "ANTHROPIC_API_KEY": "ant-v1"}
+    assert mid_refresh_scopes == ["ant-v1"]
+    assert hermes_home_key(home) not in env_loader._APPLIED_HOMES
+    assert len(calls) == 6
+
+    mono[0] += retry_sec
+    now[0] += retry_sec
+    stage[0] = 3
+    assert env_loader.hydrate_profile_secret_sources(home) == {}
+    assert hermes_home_key(home) not in env_loader._APPLIED_HOMES
+    assert len(calls) == 8
+
+    mono[0] += retry_sec
+    now[0] += retry_sec
+    stage[0] = 4
+    expected = {"OPENROUTER_API_KEY": "sk-v2", "ANTHROPIC_API_KEY": "ant-v2"}
+    assert env_loader.hydrate_profile_secret_sources(home) == expected
+    assert build_profile_secret_scope(home)["ANTHROPIC_API_KEY"] == "ant-v2"
+    assert hermes_home_key(home) in env_loader._APPLIED_HOMES
+    assert len(calls) == 10
+
+    assert env_loader.hydrate_profile_secret_sources(home) == expected
+    assert len(calls) == 10

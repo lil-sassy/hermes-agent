@@ -343,13 +343,24 @@ def test_apply_never_sets_lowercase_launch_only_key(monkeypatch, tmp_path):
 
 
 def test_stale_fallback_rotates_and_evicts(monkeypatch, tmp_path):
+    refs = {"A": "op://V/401k/a", "B": "op://V/Network/b"}
+    monkeypatch.setattr(op, "find_op", lambda *_a, **_k: tmp_path / "op")
+
     def step(a, b, t=1100.0, ttl=60):
         monkeypatch.setattr(op.time, "time", lambda: t)
         monkeypatch.setattr(op.subprocess, "run", lambda cmd, **k: {"a": a, "b": b}[cmd[-1][-1]])
-        return op.fetch_onepassword_secrets(references={"A": "op://V/401k/a", "B": "op://V/Network/b"}, binary=tmp_path / "op", cache_ttl_seconds=ttl, home_path=tmp_path)[0]
-    assert step(_ok("a1"), _ok("b1"), 1000.0) == {"A": "a1", "B": "b1"}
-    assert step(_ok("a2"), _err(1, "Too many requests. Your client has been rate-limited.")) == {"A": "a2", "B": "b1"}
-    op._CACHE[next(iter(op._CACHE))] = op.CachedFetch({"A": "old", "B": "old"}, 1000.0)
-    assert step(_err(1, "Authentication: Network: failed"), _err(1, 'Post "https://x/401": i/o timeout')) == {"A": "a2", "B": "b1"}
-    assert step(_ok("a2"), _err(1, '"Network" isn\'t an item')) == {"A": "a2"} and step(_err(1, "429 rate-limited"), _err(1, "429 rate-limited"), ttl=300) == {}
-    assert step(_ok("a3"), _ok("b3"), 1000.0) == {"A": "a3", "B": "b3"} and step(_ok("a4"), _err(1, "401 Unauthorized: session timeout")) == {"A": "a4"} and step(_err(1, "429 rate-limited"), _err(1, "429 rate-limited")) == {}
+        res = op.OnePasswordSource().fetch({"env": refs, "cache_ttl_seconds": ttl}, tmp_path)
+        return res.secrets, res.stale, res.unresolved
+
+    assert step(_ok("a1"), _ok("b1"), 1000.0) == ({"A": "a1", "B": "b1"}, False, [])
+    assert step(_err(1, "429"), _err(1, "429"), 1010.0) == ({"A": "a1", "B": "b1"}, False, [])
+    assert step(_err(1, "429"), _err(1, "429"), 1100.0) == ({"A": "a1", "B": "b1"}, True, [])
+    assert step(_ok("a2"), _err(1, "Too many requests. Your client has been rate-limited."), 1130.0, ttl=300) == ({"A": "a2", "B": "b1"}, True, [])
+    cache_key = next(iter(op._CACHE))
+    op._CACHE[cache_key] = op.CachedFetch({"A": "a1", "B": "b1"}, 1000.0)
+    assert step(_err(1, "Authentication: Network: failed"), _err(1, 'Post "https://x/401": i/o timeout'), 1160.0, ttl=300) == ({"A": "a2", "B": "b1"}, True, [])
+    assert step(_err(1, '"Network" isn\'t an item'), _err(1, "429 rate-limited")) == ({}, False, ["A", "B"])
+    assert step(_err(1, "429 rate-limited"), _err(1, "429 rate-limited"), ttl=300) == ({}, False, ["A", "B"])
+    assert step(_ok("a3"), _ok("b3"), 1000.0) == ({"A": "a3", "B": "b3"}, False, [])
+    assert step(_ok("a4"), _err(1, "401 Unauthorized: session timeout")) == ({"A": "a4"}, False, ["B"])
+    assert step(_err(1, "429 rate-limited"), _err(1, "429 rate-limited")) == ({}, False, ["A", "B"])
